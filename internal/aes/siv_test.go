@@ -3,7 +3,9 @@ package aes
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -44,12 +46,12 @@ func TestRFC5297_A1(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	got := s.Seal([][]byte{ad}, pt)
+	got := s.Seal(nil, nil, ad, pt)
 	if !bytes.Equal(got, want) {
 		t.Errorf("Seal mismatch\n got  %x\n want %x", got, want)
 	}
 
-	recovered, err := s.Open([][]byte{ad}, got)
+	recovered, err := s.Open(nil, nil, ad, got)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -85,12 +87,12 @@ func TestRFC5297_A2(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	got := s.Seal([][]byte{ad1, ad2, nonce}, pt)
+	got := s.Seal(nil, [][]byte{ad1, ad2}, nonce, pt)
 	if !bytes.Equal(got, want) {
 		t.Errorf("Seal mismatch\n got  %x\n want %x", got, want)
 	}
 
-	recovered, err := s.Open([][]byte{ad1, ad2, nonce}, got)
+	recovered, err := s.Open(nil, [][]byte{ad1, ad2}, nonce, got)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -227,11 +229,11 @@ func TestSIVRoundTrip(t *testing.T) {
 			for _, sz := range sivDataSizes {
 				t.Run(fmt.Sprintf("%dB", sz), func(t *testing.T) {
 					pt := seqBytes(sz)
-					ct := s.Seal(ads, pt)
+					ct := s.Seal(nil, ads, nil, pt)
 					if len(ct) != sz+sivBlockSize {
 						t.Fatalf("ciphertext length = %d, want %d", len(ct), sz+sivBlockSize)
 					}
-					got, err := s.Open(ads, ct)
+					got, err := s.Open(nil, ads, nil, ct)
 					if err != nil {
 						t.Fatalf("Open: %v", err)
 					}
@@ -256,8 +258,8 @@ func TestSIVDeterministic(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct1 := s.Seal([][]byte{ad}, pt)
-	ct2 := s.Seal([][]byte{ad}, pt)
+	ct1 := s.Seal(nil, nil, ad, pt)
+	ct2 := s.Seal(nil, nil, ad, pt)
 	if !bytes.Equal(ct1, ct2) {
 		t.Error("SIV is not deterministic: two identical encryptions differ")
 	}
@@ -273,10 +275,10 @@ func TestSIVAuthFail_TamperedTag(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal(nil, pt)
+	ct := s.Seal(nil, nil, nil, pt)
 	ct[0] ^= 0xff
 
-	if _, err := s.Open(nil, ct); err == nil {
+	if _, err := s.Open(nil, nil, nil, ct); err == nil {
 		t.Error("Open accepted tampered SIV tag; expected error")
 	}
 }
@@ -291,10 +293,10 @@ func TestSIVAuthFail_TamperedBody(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal(nil, pt)
+	ct := s.Seal(nil, nil, nil, pt)
 	ct[sivBlockSize] ^= 0x01
 
-	if _, err := s.Open(nil, ct); err == nil {
+	if _, err := s.Open(nil, nil, nil, ct); err == nil {
 		t.Error("Open accepted tampered ciphertext body; expected error")
 	}
 }
@@ -311,9 +313,9 @@ func TestSIVAuthFail_WrongAD(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal([][]byte{ad}, pt)
+	ct := s.Seal(nil, nil, ad, pt)
 	wrongAD := fillBytes(16, 0xbb)
-	if _, err := s.Open([][]byte{wrongAD}, ct); err == nil {
+	if _, err := s.Open(nil, nil, wrongAD, ct); err == nil {
 		t.Error("Open accepted mismatched AD; expected error")
 	}
 }
@@ -328,7 +330,7 @@ func TestSIVCiphertextTooShort(t *testing.T) {
 	}
 
 	short := make([]byte, sivBlockSize-1)
-	if _, err := s.Open(nil, short); err == nil {
+	if _, err := s.Open(nil, nil, nil, short); err == nil {
 		t.Error("Open accepted ciphertext shorter than block size; expected error")
 	}
 }
@@ -343,8 +345,8 @@ func TestSIVNoAD(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal(nil, pt)
-	got, err := s.Open(nil, ct)
+	ct := s.Seal(nil, nil, nil, pt)
+	got, err := s.Open(nil, nil, nil, ct)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -369,9 +371,9 @@ func TestSIVMultipleAD(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal(ads, pt)
+	ct := s.Seal(nil, ads, nil, pt)
 
-	if _, err := s.Open(ads, ct); err != nil {
+	if _, err := s.Open(nil, ads, nil, ct); err != nil {
 		t.Fatalf("Open with correct AD: %v", err)
 	}
 
@@ -383,7 +385,7 @@ func TestSIVMultipleAD(t *testing.T) {
 		bad[0] ^= 0xff
 		tampered[i] = bad
 
-		if _, err := s.Open(tampered, ct); err == nil {
+		if _, err := s.Open(nil, tampered, nil, ct); err == nil {
 			t.Errorf("Open with tampered AD[%d] succeeded; expected error", i)
 		}
 	}
@@ -410,12 +412,248 @@ func TestSIVExactBlockSize(t *testing.T) {
 		t.Fatalf("NewSIV: %v", err)
 	}
 
-	ct := s.Seal([][]byte{ad}, pt)
-	got, err := s.Open([][]byte{ad}, ct)
+	ct := s.Seal(nil, nil, ad, pt)
+	got, err := s.Open(nil, nil, ad, ct)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	if !bytes.Equal(got, pt) {
 		t.Error("round-trip at exact block size failed")
+	}
+}
+
+func TestSIVBindAdditionalData(t *testing.T) {
+	for _, newCipher := range []func([]byte) (*SIV, error){NewSIV, NewGHASHSIV} {
+		key := seqBytes(32)
+		ref, err := newCipher(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := newCipher(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixed := [][]byte{nil, seqBytes(1), seqBytes(16), {}, seqBytes(31), seqBytes(1025)}
+		for _, item := range fixed {
+			data := bytes.Clone(item)
+			s.BindAdditionalData([][]byte{data})
+			clear(data)
+		}
+		for _, aad := range [][]byte{nil, seqBytes(9), seqBytes(32)} {
+			for _, n := range []int{0, 1, 15, 16, 17, 32, 48, 63, 64, 65, 1024} {
+				msg := seqBytes(n)
+				want := ref.Seal(nil, fixed, aad, msg)
+				got := s.Seal(nil, nil, aad, msg)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("precomputed S2V mismatch for %d bytes and %d bytes of AAD", n, len(aad))
+				}
+				plain, openErr := s.Open(nil, nil, aad, want)
+				if openErr != nil || !bytes.Equal(plain, msg) {
+					t.Fatalf("Open(%d bytes, %d bytes of AAD): %v", n, len(aad), openErr)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkSIVAdditionalData(b *testing.B) {
+	key := seqBytes(32)
+	fixed := [][]byte{seqBytes(16), seqBytes(1024)}
+	aad := seqBytes(32)
+	for _, n := range []int{16, 47, 64, 65, 1024} {
+		msg := seqBytes(n)
+		for _, precompute := range []bool{false, true} {
+			b.Run(fmt.Sprintf("%dB/Precompute=%t", n, precompute), func(b *testing.B) {
+				s, err := NewSIV(key)
+				if err != nil {
+					b.Fatal(err)
+				}
+				data := fixed
+				if precompute {
+					s.BindAdditionalData(fixed)
+					data = nil
+				}
+				dst := make([]byte, 0, n+sivBlockSize)
+				b.ReportAllocs()
+				for b.Loop() {
+					sivBenchOutput = s.Seal(dst, data, aad, msg)
+				}
+			})
+		}
+	}
+}
+
+func TestSIVBuffers(t *testing.T) {
+	constructors := []struct {
+		new  func([]byte) (*SIV, error)
+		name string
+		key  []byte
+	}{
+		{name: "CMAC", key: fillBytes(32, 0x41), new: NewSIV},
+		{name: "GHASH", key: fillBytes(16, 0x42), new: NewGHASHSIV},
+	}
+	fixedAAD := [][]byte{fillBytes(11, 0xa1)}
+	aad := fillBytes(13, 0xa2)
+
+	for _, tc := range constructors {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := tc.new(tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, size := range []int{0, 1, 15, 16, 17, 47, 1 << 10} {
+				t.Run(fmt.Sprintf("%dB", size), func(t *testing.T) {
+					plaintext := seqBytes(size)
+					want := s.Seal(nil, fixedAAD, aad, plaintext)
+					inPlace := make([]byte, len(plaintext), len(want))
+					copy(inPlace, plaintext)
+
+					sealed := s.Seal(inPlace[:0], fixedAAD, aad, inPlace)
+					if !bytes.Equal(sealed, want) {
+						t.Fatalf("in-place Seal mismatch\n got  %x\n want %x", sealed, want)
+					}
+					opened, openErr := s.Open(sealed[:0], fixedAAD, aad, sealed)
+					if openErr != nil {
+						t.Fatal(openErr)
+					}
+					if !bytes.Equal(opened, plaintext) {
+						t.Fatalf("in-place Open mismatch\n got  %x\n want %x", opened, plaintext)
+					}
+				})
+			}
+
+			plaintext := seqBytes(47)
+			want := s.Seal(nil, fixedAAD, aad, plaintext)
+			prefix := []byte("prefix")
+			dst := make([]byte, len(prefix), len(prefix)+len(want))
+			copy(dst, prefix)
+			sealed := s.Seal(dst, fixedAAD, aad, plaintext)
+			if !bytes.Equal(sealed[:len(prefix)], prefix) || !bytes.Equal(sealed[len(prefix):], want) {
+				t.Fatal("Seal did not append to dst")
+			}
+			openedDst := make([]byte, len(prefix), len(prefix)+len(plaintext))
+			copy(openedDst, prefix)
+			opened, err := s.Open(openedDst, fixedAAD, aad, want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(opened[:len(prefix)], prefix) || !bytes.Equal(opened[len(prefix):], plaintext) {
+				t.Fatal("Open did not append to dst")
+			}
+
+			tampered := append([]byte(nil), want...)
+			tampered[0] ^= 1
+			failure := make([]byte, len(prefix)+len(plaintext))
+			copy(failure, prefix)
+			for i := len(prefix); i < len(failure); i++ {
+				failure[i] = 0xff
+			}
+			if got, err := s.Open(failure[:len(prefix)], fixedAAD, aad, tampered); got != nil || err != ErrSIVOpen {
+				t.Fatalf("Open failure = (%x, %v), want (nil, ErrSIVOpen)", got, err)
+			}
+			if !bytes.Equal(failure[:len(prefix)], prefix) {
+				t.Fatal("Open changed the dst prefix on authentication failure")
+			}
+			for _, value := range failure[len(prefix):] {
+				if value != 0 {
+					t.Fatal("Open left unauthenticated plaintext in dst")
+				}
+			}
+		})
+	}
+}
+
+func TestSIVOverlap(t *testing.T) {
+	s, err := NewSIV(fillBytes(32, 0x51))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext := seqBytes(32)
+	ciphertext := s.Seal(nil, nil, nil, plaintext)
+
+	tests := []struct {
+		fn   func()
+		name string
+	}{
+		{name: "Seal plaintext", fn: func() {
+			buf := make([]byte, 64)
+			s.Seal(buf[1:1], nil, nil, buf[:32])
+		}},
+		{name: "Seal AAD", fn: func() {
+			buf := make([]byte, 32)
+			s.Seal(buf[:0], nil, buf[:16], nil)
+		}},
+		{name: "Seal fixed AAD", fn: func() {
+			buf := make([]byte, 32)
+			s.Seal(buf[:0], [][]byte{buf[:16]}, nil, nil)
+		}},
+		{name: "Open ciphertext", fn: func() {
+			_, _ = s.Open(ciphertext[1:1], nil, nil, ciphertext)
+		}},
+		{name: "Open AAD", fn: func() {
+			_, _ = s.Open(ciphertext[:0], nil, ciphertext[:16], ciphertext)
+		}},
+		{name: "Open fixed AAD", fn: func() {
+			_, _ = s.Open(ciphertext[:0], [][]byte{ciphertext[:16]}, nil, ciphertext)
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("operation accepted invalid overlap")
+				}
+			}()
+			tc.fn()
+		})
+	}
+}
+
+func TestSIVConcurrent(t *testing.T) {
+	constructors := []struct {
+		new  func([]byte) (*SIV, error)
+		name string
+		key  []byte
+	}{
+		{name: "CMAC", key: fillBytes(32, 0x61), new: NewSIV},
+		{name: "GHASH", key: fillBytes(16, 0x62), new: NewGHASHSIV},
+	}
+
+	for _, tc := range constructors {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := tc.new(tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixedAAD := [][]byte{fillBytes(17, 0x63)}
+			aad := fillBytes(19, 0x64)
+			plaintext := seqBytes(257)
+			want := s.Seal(nil, fixedAAD, aad, plaintext)
+
+			var wg sync.WaitGroup
+			errs := make(chan error, 8)
+			for range 8 {
+				wg.Go(func() {
+					for range 100 {
+						ciphertext := s.Seal(nil, fixedAAD, aad, plaintext)
+						if !bytes.Equal(ciphertext, want) {
+							errs <- errors.New("concurrent Seal mismatch")
+							return
+						}
+						got, err := s.Open(nil, fixedAAD, aad, ciphertext)
+						if err != nil || !bytes.Equal(got, plaintext) {
+							errs <- fmt.Errorf("concurrent Open: %v", err)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Error(err)
+			}
+		})
 	}
 }

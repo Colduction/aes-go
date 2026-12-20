@@ -25,6 +25,8 @@ var sivBenchKeySizes = []struct {
 	{"AES-256-SIV", 64},
 }
 
+var sivBenchOutput []byte
+
 // BenchmarkSIVSeal measures the Seal (encrypt + authenticate) path.
 func BenchmarkSIVSeal(b *testing.B) {
 	for _, ks := range sivBenchKeySizes {
@@ -43,8 +45,8 @@ func BenchmarkSIVSeal(b *testing.B) {
 				b.SetBytes(int64(sz.n))
 				b.ReportAllocs()
 				b.ResetTimer()
-				for range b.N {
-					_ = s.Seal([][]byte{ad}, pt)
+				for b.Loop() {
+					sivBenchOutput = s.Seal(nil, nil, ad, pt)
 				}
 			})
 		}
@@ -64,14 +66,14 @@ func BenchmarkSIVOpen(b *testing.B) {
 
 		for _, sz := range sivBenchSizes {
 			pt := fillBytes(sz.n, 0x42)
-			ct := s.Seal([][]byte{ad}, pt)
+			ct := s.Seal(nil, nil, ad, pt)
 
 			b.Run(ks.label+"/"+sz.name, func(b *testing.B) {
 				b.SetBytes(int64(sz.n))
 				b.ReportAllocs()
 				b.ResetTimer()
-				for range b.N {
-					_, _ = s.Open([][]byte{ad}, ct)
+				for b.Loop() {
+					sivBenchOutput, _ = s.Open(nil, nil, ad, ct)
 				}
 			})
 		}
@@ -86,7 +88,7 @@ func BenchmarkSIVNew(b *testing.B) {
 
 		b.Run(ks.label, func(b *testing.B) {
 			b.ReportAllocs()
-			for range b.N {
+			for b.Loop() {
 				_, _ = NewSIV(key)
 			}
 		})
@@ -109,8 +111,8 @@ func BenchmarkSIVSealNoAD(b *testing.B) {
 			b.SetBytes(int64(sz.n))
 			b.ReportAllocs()
 			b.ResetTimer()
-			for range b.N {
-				_ = s.Seal(nil, pt)
+			for b.Loop() {
+				sivBenchOutput = s.Seal(nil, nil, nil, pt)
 			}
 		})
 	}
@@ -130,9 +132,46 @@ func BenchmarkCMAC(b *testing.B) {
 			b.SetBytes(int64(sz.n))
 			b.ReportAllocs()
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				p.cmac(msg, &out)
 			}
 		})
+	}
+}
+
+func BenchmarkSIVSealReuse(b *testing.B) {
+	key := fillBytes(32, 0xab)
+	ad := fillBytes(16, 0xcd)
+	pt := fillBytes(1<<10, 0x42)
+	s, err := NewSIV(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dst := make([]byte, 0, sivBlockSize+len(pt))
+
+	b.SetBytes(int64(len(pt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sivBenchOutput = s.Seal(dst[:0], nil, ad, pt)
+	}
+}
+
+func BenchmarkSIVOpenReuse(b *testing.B) {
+	key := fillBytes(32, 0xab)
+	ad := fillBytes(16, 0xcd)
+	pt := fillBytes(1<<10, 0x42)
+	s, err := NewSIV(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ct := s.Seal(nil, nil, ad, pt)
+	dst := make([]byte, 0, len(pt))
+
+	b.SetBytes(int64(len(pt)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sivBenchOutput, _ = s.Open(dst[:0], nil, ad, ct)
 	}
 }

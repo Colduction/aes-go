@@ -1,192 +1,181 @@
-// Package aes provides internal AES cipher-mode primitives.
 package aes
 
 import (
 	"crypto/aes"
+	"crypto/cipher"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"math"
+	"sync"
 )
 
-// GCMSIV implements RFC 8452 AES-GCM-SIV authenticated encryption.
+const (
+	gcmsivNonceSize = 12
+	gcmsivMaxData   = uint64(1) << 36
+)
+
+// GCMSIV implements reusable RFC 8452 AES-GCM-SIV authenticated encryption.
+// A [GCMSIV] is safe for concurrent use and must not be copied after first use.
+// POLYVAL uses the byte-reversal identity in [RFC 8452, Appendix A].
+// Each input is padded independently to a whole number of 16-byte blocks.
 //
-// AES-GCM-SIV uses POLYVAL (a variant of GHASH in the "reverse" field) as its
-// authentication primitive and a key-derivation step to produce per-nonce
-// authentication and encryption keys from a single master key.
-//
-// Key sizes: 16 bytes (AES-128-GCM-SIV) or 32 bytes (AES-256-GCM-SIV).
-// Nonce size: 12 bytes (fixed by the RFC).
-// Tag size: 16 bytes, appended at the end of the ciphertext.
+// [RFC 8452, Appendix A]: https://www.rfc-editor.org/rfc/rfc8452#appendix-A
 type GCMSIV struct {
-	keyLen    int
-	masterKey [32]byte
-	nonce     [12]byte
+	master  cipher.Block
+	scratch sync.Pool
+	keyLen  int
 }
 
-// NewGCMSIV creates an RFC 8452 AES-GCM-SIV AEAD from a 16 or 32-byte master
-// key and a 12-byte nonce. The nonce must be unique per encryption operation.
-func NewGCMSIV(masterKey, nonce []byte) (*GCMSIV, error) {
+type gcmsivScratch struct {
+	encryptionKey [32]byte
+	authKey       [sivBlockSize]byte
+	counter       [sivBlockSize]byte
+	block         [sivBlockSize]byte
+	sum           [sivBlockSize]byte
+	tag           [sivBlockSize]byte
+	nonce         [gcmsivNonceSize]byte
+}
+
+// NewGCMSIV creates a [GCMSIV] from a 16- or 32-byte master key.
+func NewGCMSIV(masterKey []byte) (*GCMSIV, error) {
 	switch len(masterKey) {
 	case 16, 32:
 	default:
 		return nil, errors.New("siv: GCM-SIV master key must be 16 or 32 bytes")
 	}
-	if len(nonce) != 12 {
-		return nil, errors.New("siv: GCM-SIV nonce must be 12 bytes")
-	}
-	g := &GCMSIV{keyLen: len(masterKey)}
-	copy(g.masterKey[:], masterKey)
-	copy(g.nonce[:], nonce)
-	return g, nil
-}
-
-// gcmsivDeriveKeys performs the RFC 8452 section 4 per-nonce key derivation.
-//
-// Counter blocks are LE32(i) || nonce (16 bytes). The master-key cipher
-// encrypts each counter block and the first 8 bytes of each output are
-// accumulated until we have 16 bytes for the authentication key and
-// 16 or 32 bytes for the encryption key.
-//
-// Returns authKey (16 bytes) and encKey (16 or 32 bytes, len == g.keyLen).
-func (g *GCMSIV) gcmsivDeriveKeys() (authKey [16]byte, encKey []byte) {
-	block, err := aes.NewCipher(g.masterKey[:g.keyLen])
+	master, err := aes.NewCipher(masterKey)
 	if err != nil {
-		panic("siv: gcmsivDeriveKeys: " + err.Error())
+		return nil, err
 	}
-
-	need := 16 + g.keyLen
-	material := make([]byte, 0, 40)
-
-	var ctr [sivBlockSize]byte
-	copy(ctr[4:], g.nonce[:])
-
-	for i := 0; len(material) < need; i++ {
-		binary.LittleEndian.PutUint32(ctr[:4], uint32(i))
-		var enc [sivBlockSize]byte
-		block.Encrypt(enc[:], ctr[:])
-		material = append(material, enc[:8]...)
-	}
-
-	copy(authKey[:], material[:16])
-	encKey = make([]byte, g.keyLen)
-	copy(encKey, material[16:16+g.keyLen])
-	return
+	return &GCMSIV{master: master, keyLen: len(masterKey)}, nil
 }
 
-// gcmsivPolyval computes POLYVAL(H, aad, plaintext, lenBlock) per RFC 8452 section 4.
-// It reuses our existing polyvalCompute helper from siv_ghash.go.
-func gcmsivPolyval(authKey *[16]byte, aad, plaintext []byte) (result [sivBlockSize]byte) {
-	var lenBlock [sivBlockSize]byte
-	binary.LittleEndian.PutUint64(lenBlock[0:], uint64(len(aad))*8)
-	binary.LittleEndian.PutUint64(lenBlock[8:], uint64(len(plaintext))*8)
-	return polyvalCompute(authKey, aad, plaintext, lenBlock[:])
-}
-
-// gcmsivComputeTag computes the RFC 8452 authentication tag.
-//
-// S = POLYVAL(authKey, aad, plaintext) XOR nonce  (bytes 0..11)
-// S[15] &= 0x7f  (clear bit 127)
-// tag = AES_encKey(S)
-func (g *GCMSIV) gcmsivComputeTag(encKey []byte, authKey *[16]byte, aad, plaintext []byte) (tag [sivBlockSize]byte) {
-	S := gcmsivPolyval(authKey, aad, plaintext)
-
-	for i := 0; i < 12; i++ {
-		S[i] ^= g.nonce[i]
-	}
-
-	S[15] &= 0x7f
-
-	block, err := aes.NewCipher(encKey)
-	if err != nil {
-		panic("siv: gcmsivComputeTag: " + err.Error())
-	}
-	block.Encrypt(tag[:], S[:])
-	return
-}
-
-// gcmsivCTREncrypt encrypts/decrypts using AES-CTR with the RFC 8452 counter
-// mode: the initial counter is the tag with bit 127 set (tag[15] |= 0x80),
-// and the counter increments as a 32-bit little-endian value in bytes 0..3
-// (the remaining 12 bytes of the counter block are fixed).
-//
-// This is NOT the standard NIST CTR (which increments the last 4 bytes as
-// big-endian). The 32-bit LE counter means this is limited to 2^32-1 blocks
-// (~64 GiB) but the RFC imposes a 65535-block (1 MiB) per-call limit anyway.
-func gcmsivCTREncrypt(encKey []byte, tag *[sivBlockSize]byte, dst, src []byte) {
-	block, err := aes.NewCipher(encKey)
-	if err != nil {
-		panic("siv: gcmsivCTREncrypt: " + err.Error())
-	}
-
-	var ctr [sivBlockSize]byte
-	copy(ctr[:], tag[:])
-	ctr[15] |= 0x80
-
-	var keyStream [sivBlockSize]byte
-	ctrVal := binary.LittleEndian.Uint32(ctr[:4])
-
-	for len(src) > 0 {
-		binary.LittleEndian.PutUint32(ctr[:4], ctrVal)
-		block.Encrypt(keyStream[:], ctr[:])
-		ctrVal++
-
-		n := len(src)
-		if n > sivBlockSize {
-			n = sivBlockSize
+func (g *GCMSIV) deriveKeys(nonce []byte, scratch *gcmsivScratch) cipher.Block {
+	copy(scratch.counter[4:], nonce)
+	for i := range 2 + g.keyLen/8 {
+		binary.LittleEndian.PutUint32(scratch.counter[:4], uint32(i))
+		g.master.Encrypt(scratch.block[:], scratch.counter[:])
+		if i < 2 {
+			copy(scratch.authKey[i*8:], scratch.block[:8])
+		} else {
+			copy(scratch.encryptionKey[(i-2)*8:], scratch.block[:8])
 		}
-		for i := range n {
-			dst[i] = src[i] ^ keyStream[i]
-		}
-		src = src[n:]
-		dst = dst[n:]
+	}
+	encryption, err := aes.NewCipher(scratch.encryptionKey[:g.keyLen])
+	clear(scratch.encryptionKey[:])
+	if err != nil {
+		panic(err)
+	}
+	return encryption
+}
+
+func gcmsivTag(block cipher.Block, scratch *gcmsivScratch, tag *[sivBlockSize]byte, nonce, aad, plaintext []byte) {
+	binary.LittleEndian.PutUint64(scratch.counter[:8], uint64(len(aad))*8)
+	binary.LittleEndian.PutUint64(scratch.counter[8:], uint64(len(plaintext))*8)
+	scratch.sum = polyvalCompute(&scratch.authKey, aad, plaintext, scratch.counter[:])
+	for i := range gcmsivNonceSize {
+		scratch.sum[i] ^= nonce[i]
+	}
+	scratch.sum[sivBlockSize-1] &= 0x7f
+	block.Encrypt(tag[:], scratch.sum[:])
+}
+
+func gcmsivCrypt(block cipher.Block, scratch *gcmsivScratch, tag *[sivBlockSize]byte, dst, src []byte) {
+	scratch.counter = *tag
+	scratch.counter[sivBlockSize-1] |= 0x80
+	value := binary.LittleEndian.Uint32(scratch.counter[:4])
+	for len(src) >= sivBlockSize {
+		block.Encrypt(scratch.block[:], scratch.counter[:])
+		XORBlock(dst, src, scratch.block[:])
+		src, dst = src[sivBlockSize:], dst[sivBlockSize:]
+		value++
+		binary.LittleEndian.PutUint32(scratch.counter[:4], value)
+	}
+	if len(src) > 0 {
+		block.Encrypt(scratch.block[:], scratch.counter[:])
+		subtle.XORBytes(dst, src, scratch.block[:])
 	}
 }
 
-// Seal encrypts and authenticates plaintext with associated data aad.
-//
-// Output layout: ciphertext || tag (16-byte authentication tag at the end).
-// This follows the RFC 8452 convention (opposite to AES-CMAC-SIV which places
-// the SIV at the front).
-func (g *GCMSIV) Seal(aad, plaintext []byte) ([]byte, error) {
-	authKey, encKey := g.gcmsivDeriveKeys()
+// Seal appends ciphertext and its authentication tag to dst. The appended
+// output may overlap plaintext exactly, but must not otherwise overlap
+// plaintext or aad. [GCMSIV.Seal] panics if nonce is not 12 bytes or either input
+// exceeds the RFC limit.
+func (g *GCMSIV) Seal(dst, nonce, aad, plaintext []byte) []byte {
+	if len(nonce) != gcmsivNonceSize {
+		panic("siv: incorrect GCM-SIV nonce length")
+	}
+	if uint64(len(aad)) > gcmsivMaxData || uint64(len(plaintext)) > gcmsivMaxData ||
+		len(plaintext) > math.MaxInt-len(dst)-sivBlockSize {
+		panic("siv: GCM-SIV message too large")
+	}
 
-	tag := g.gcmsivComputeTag(encKey, &authKey, aad, plaintext)
-
-	out := make([]byte, len(plaintext)+sivBlockSize)
-	gcmsivCTREncrypt(encKey, &tag, out[:len(plaintext)], plaintext)
-
-	copy(out[len(plaintext):], tag[:])
-	return out, nil
+	start := len(dst)
+	n := len(plaintext) + sivBlockSize
+	if cap(dst)-start >= n {
+		dst = dst[:start+n]
+	} else {
+		dst = append(dst, make([]byte, n)...)
+	}
+	out := dst[start:]
+	if inexactOverlap(out, plaintext) || anyOverlap(out, aad) {
+		panic("siv: invalid buffer overlap")
+	}
+	scratch, _ := g.scratch.Get().(*gcmsivScratch)
+	if scratch == nil {
+		scratch = new(gcmsivScratch)
+	}
+	block := g.deriveKeys(nonce, scratch)
+	gcmsivTag(block, scratch, &scratch.tag, nonce, aad, plaintext)
+	gcmsivCrypt(block, scratch, &scratch.tag, out[:len(plaintext)], plaintext)
+	copy(out[len(plaintext):], scratch.tag[:])
+	*scratch = gcmsivScratch{}
+	g.scratch.Put(scratch)
+	return dst
 }
 
-// Open authenticates and decrypts ciphertext (body || 16-byte tag).
-//
-// Returns the plaintext on success. On authentication failure it returns
-// ErrSIVOpen and never exposes unauthenticated plaintext to the caller.
-func (g *GCMSIV) Open(aad, ciphertext []byte) ([]byte, error) {
-	if len(ciphertext) < sivBlockSize {
+// Open authenticates ciphertext and appends its plaintext to dst. The appended
+// output may overlap ciphertext exactly, but must not otherwise overlap
+// ciphertext or aad. On authentication failure, [GCMSIV.Open] clears appended plaintext.
+// [GCMSIV.Open] panics if nonce is not 12 bytes and returns [ErrSIVOpen] on failure.
+func (g *GCMSIV) Open(dst, nonce, aad, ciphertext []byte) ([]byte, error) {
+	if len(nonce) != gcmsivNonceSize {
+		panic("siv: incorrect GCM-SIV nonce length")
+	}
+	if len(ciphertext) < sivBlockSize || uint64(len(aad)) > gcmsivMaxData ||
+		uint64(len(ciphertext)) > gcmsivMaxData+sivBlockSize ||
+		len(dst) > math.MaxInt-len(ciphertext)+sivBlockSize {
 		return nil, ErrSIVOpen
 	}
 
 	body := ciphertext[:len(ciphertext)-sivBlockSize]
-	var tag [sivBlockSize]byte
-	copy(tag[:], ciphertext[len(ciphertext)-sivBlockSize:])
-
-	authKey, encKey := g.gcmsivDeriveKeys()
-
-	pt := make([]byte, len(body))
-	gcmsivCTREncrypt(encKey, &tag, pt, body)
-
-	expected := g.gcmsivComputeTag(encKey, &authKey, aad, pt)
-
-	var mismatch uint8
-	for i := range sivBlockSize {
-		mismatch |= tag[i] ^ expected[i]
+	start := len(dst)
+	if cap(dst)-start >= len(body) {
+		dst = dst[:start+len(body)]
+	} else {
+		dst = append(dst, make([]byte, len(body))...)
 	}
-	if mismatch != 0 {
-		for i := range pt {
-			pt[i] = 0
-		}
+	out := dst[start:]
+	if inexactOverlap(out, ciphertext) || anyOverlap(out, aad) {
+		panic("siv: invalid buffer overlap")
+	}
+	scratch, _ := g.scratch.Get().(*gcmsivScratch)
+	if scratch == nil {
+		scratch = new(gcmsivScratch)
+	}
+	copy(scratch.nonce[:], nonce)
+	copy(scratch.tag[:], ciphertext[len(body):])
+	block := g.deriveKeys(scratch.nonce[:], scratch)
+	gcmsivCrypt(block, scratch, &scratch.tag, out, body)
+	expected := (*[sivBlockSize]byte)(scratch.encryptionKey[:sivBlockSize])
+	gcmsivTag(block, scratch, expected, scratch.nonce[:], aad, out)
+	ok := subtle.ConstantTimeCompare(scratch.tag[:], expected[:])
+	*scratch = gcmsivScratch{}
+	g.scratch.Put(scratch)
+	if ok != 1 {
+		clear(out)
 		return nil, ErrSIVOpen
 	}
-	return pt, nil
+	return dst, nil
 }

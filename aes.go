@@ -15,19 +15,14 @@ type Mode uint8
 const (
 	// ModeCBC selects cipher block chaining mode.
 	ModeCBC Mode = iota + 1
-
 	// ModeCFB selects cipher feedback mode.
 	ModeCFB
-
 	// ModeCTR selects counter mode.
 	ModeCTR
-
 	// ModeECB selects electronic codebook mode.
 	ModeECB
-
 	// ModeIGE selects infinite garble extension mode.
 	ModeIGE
-
 	// ModeOFB selects output feedback mode.
 	ModeOFB
 )
@@ -40,16 +35,19 @@ const (
 
 	// KeySize128 is the size, in bytes, of an AES-128 key.
 	KeySize128 = 16
-
 	// KeySize192 is the size, in bytes, of an AES-192 key.
 	KeySize192 = 24
-
 	// KeySize256 is the size, in bytes, of an AES-256 key.
 	KeySize256 = 32
 )
 
-// ErrUnknownMode is returned when New is called with an unknown mode.
-var ErrUnknownMode = errors.New("aes: unknown cipher mode")
+var (
+	// ErrUnknownMode is returned when New is called with an unknown mode.
+	ErrUnknownMode = errors.New("aes: unknown cipher mode")
+	// ErrUnexpectedIV is returned by the per-message IV methods when an IV is
+	// supplied for [ModeECB].
+	ErrUnexpectedIV = errors.New("aes: ECB mode does not use an IV")
+)
 
 // KeySizeError is returned when an AES key has the wrong length.
 type KeySizeError int

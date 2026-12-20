@@ -3,35 +3,56 @@ package aes
 import (
 	stdaes "crypto/aes"
 	"crypto/cipher"
+	"crypto/subtle"
 
-	"github.com/colduction/aes-go/padding"
+	aesinternal "github.com/colduction/aes-go/internal/aes"
 )
 
-func encryptCBC(block cipher.Block, src, iv []byte, pad padding.Padding) ([]byte, error) {
-	var err error
-	if pad != nil {
-		if src, err = pad.Pad(src, stdaes.BlockSize); err != nil {
-			return nil, err
-		}
+func encryptCBC(block cipher.Block, dst, src, iv []byte) {
+	for len(src) > 0 {
+		subtle.XORBytes(dst[:stdaes.BlockSize], src[:stdaes.BlockSize], iv)
+		block.Encrypt(dst[:stdaes.BlockSize], dst[:stdaes.BlockSize])
+		iv = dst[:stdaes.BlockSize]
+		dst, src = dst[stdaes.BlockSize:], src[stdaes.BlockSize:]
 	}
-	n := len(src)
-	if n&blockMask != 0 {
-		return nil, InvalidDataError(n)
-	}
-	dst := make([]byte, n)
-	cipher.NewCBCEncrypter(block, iv).CryptBlocks(dst, src)
-	return dst, nil
 }
 
-func decryptCBC(block cipher.Block, src, iv []byte, pad padding.Padding) ([]byte, error) {
-	n := len(src)
-	if n&blockMask != 0 {
-		return nil, InvalidCiphertextError(n)
+func decryptCBC(c *Cipher, dst, src, iv []byte) {
+	if c.pool != nil {
+		mode, _ := c.pool.Get().(resettableBlockMode)
+		if mode == nil {
+			raw := cipher.NewCBCDecrypter(c.block, iv)
+			var ok bool
+			if mode, ok = raw.(resettableBlockMode); !ok {
+				raw.CryptBlocks(dst, src)
+				return
+			}
+		} else {
+			mode.SetIV(iv)
+		}
+		mode.CryptBlocks(dst, src)
+		c.pool.Put(mode)
+		return
 	}
-	dst := make([]byte, n)
-	cipher.NewCBCDecrypter(block, iv).CryptBlocks(dst, src)
-	if pad != nil {
-		return pad.Unpad(dst, stdaes.BlockSize)
+	if !exactOverlap(dst, src) {
+		decryptECB(c.block, dst, src)
+		aesinternal.XORBlock(dst, dst, iv)
+		subtle.XORBytes(dst[stdaes.BlockSize:], dst[stdaes.BlockSize:], src[:len(src)-stdaes.BlockSize])
+		return
 	}
-	return dst, nil
+	for end := len(src); end > 0; end -= stdaes.BlockSize {
+		start := end - stdaes.BlockSize
+		feedback := iv
+		if start > 0 {
+			feedback = src[start-stdaes.BlockSize : start]
+		}
+		out := dst[start:end]
+		c.block.Decrypt(out, src[start:end])
+		aesinternal.XORBlock(out, out, feedback)
+	}
+}
+
+type resettableBlockMode interface {
+	cipher.BlockMode
+	SetIV([]byte)
 }

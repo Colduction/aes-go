@@ -5,79 +5,181 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
+	"math"
+	"sync"
+	"unsafe"
 )
 
 // ErrSIVOpen is returned when SIV decryption fails authentication.
 var ErrSIVOpen = errors.New("siv: authentication failed")
 
-const sivBlockSize = aes.BlockSize // 16 bytes
+const sivBlockSize = aes.BlockSize
 
-// zeroBlock is the all-zero 128-bit string used as S2V initial input.
 var zeroBlock [sivBlockSize]byte
 
-// sivPRF is the pluggable PRF/MAC interface driving the SIV construction.
-type sivPRF interface {
-	s2v(additionalData [][]byte, plaintext []byte, out *[sivBlockSize]byte)
-}
-
 // SIV implements AES-SIV authenticated encryption with a pluggable PRF.
-// Use NewSIV for AES-CMAC-SIV (RFC 5297) or NewGHASHSIV for GHASH-SIV.
+// Use [NewSIV] for AES-CMAC-SIV or [NewGHASHSIV] for GHASH-SIV.
+// A [SIV] must not be copied after first use. After setup, [SIV.Seal]
+// and [SIV.Open] are safe for concurrent use.
 type SIV struct {
-	prf sivPRF       // PRF/MAC algorithm (CMAC or GHASH)
-	ctr cipher.Block // AES key schedule for CTR encryption
+	cmac    *cmacPRF
+	ghash   *ghashPRF
+	ctr     cipher.Block
+	scratch sync.Pool
 }
 
-// dblBlock multiplies a 128-bit GF(2^128) element by x (left-shift by 1 bit)
-// with reduction modulo x^128+x^7+x^2+x+1. Block is big-endian.
-func dblBlock(b *[sivBlockSize]byte) {
-	msb := b[0] >> 7
-	for i := range sivBlockSize - 1 {
-		b[i] = (b[i] << 1) | (b[i+1] >> 7)
+// BindAdditionalData authenticates the supplied components before all
+// per-message associated data in [SIV.Seal] and [SIV.Open]. It updates
+// the initial S2V state without retaining the input, including empty
+// components in the order given. Call only during setup, before sharing
+// the cipher or using it for encryption or decryption.
+func (s *SIV) BindAdditionalData(data [][]byte) {
+	var state *[sivBlockSize]byte
+	if s.cmac != nil {
+		state = &s.cmac.initial
+	} else {
+		state = &s.ghash.h
 	}
-	b[sivBlockSize-1] = (b[sivBlockSize-1] << 1) ^ (msb * 0x87)
+	for _, component := range data {
+		d := *state
+		dblBlock(&d)
+		if s.cmac != nil {
+			s.cmac.cmac(component, state)
+		} else {
+			ghashComputeOne(&s.ghash.productTable, component, state)
+		}
+		XORBlock(state[:], d[:], state[:])
+	}
 }
 
-// sivCTRIV derives the AES-CTR initial counter block from the SIV tag.
-// Per RFC 5297: Q = SIV bitand (1^64 || 0 || 1^31 || 0 || 1^31).
-func sivCTRIV(siv *[sivBlockSize]byte, q *[sivBlockSize]byte) {
-	copy(q[:], siv[:])
-	q[8] &^= 0x80
-	q[12] &^= 0x80
+func dblBlock(b *[sivBlockSize]byte) {
+	hi := binary.BigEndian.Uint64(b[:])
+	lo := binary.BigEndian.Uint64(b[8:])
+	binary.BigEndian.PutUint64(b[:], hi<<1|lo>>63)
+	binary.BigEndian.PutUint64(b[8:], lo<<1^((hi>>63)*0x87))
 }
 
-// Seal encrypts and authenticates plaintext with optional associated-data.
-// Output layout: SIV (16 bytes) || AES-CTR(ciphertext).
-func (s *SIV) Seal(additionalData [][]byte, plaintext []byte) []byte {
-	out := make([]byte, sivBlockSize+len(plaintext))
-	siv := (*[sivBlockSize]byte)(out[:sivBlockSize])
-	s.prf.s2v(additionalData, plaintext, siv)
-	var q [sivBlockSize]byte
-	sivCTRIV(siv, &q)
-	cipher.NewCTR(s.ctr, q[:]).XORKeyStream(out[sivBlockSize:], plaintext)
-	return out
+func anyOverlap(x, y []byte) bool {
+	return len(x) > 0 && len(y) > 0 &&
+		uintptr(unsafe.Pointer(&x[0])) <= uintptr(unsafe.Pointer(&y[len(y)-1])) &&
+		uintptr(unsafe.Pointer(&y[0])) <= uintptr(unsafe.Pointer(&x[len(x)-1]))
 }
 
-// Open authenticates and decrypts ciphertext (SIV || encrypted body).
-// Returns the plaintext on success, or ErrSIVOpen on failure.
-func (s *SIV) Open(additionalData [][]byte, ciphertext []byte) ([]byte, error) {
+func inexactOverlap(x, y []byte) bool {
+	return len(x) > 0 && len(y) > 0 && &x[0] != &y[0] && anyOverlap(x, y)
+}
+
+// Seal appends the 16-byte tag and encrypted plaintext to dst.
+// The output may overlap plaintext exactly. It panics if the overlap
+// is partial, if output overlaps associated data, or if the size overflows.
+func (s *SIV) Seal(dst []byte, fixedAAD [][]byte, aad, plaintext []byte) []byte {
+	if len(plaintext) > math.MaxInt-len(dst)-sivBlockSize {
+		panic("siv: message too large")
+	}
+
+	start := len(dst)
+	n := sivBlockSize + len(plaintext)
+	if cap(dst)-start >= n {
+		dst = dst[:start+n]
+	} else {
+		dst = append(dst, make([]byte, n)...)
+	}
+	out := dst[start:]
+	if inexactOverlap(out, plaintext) || anyOverlap(out, aad) {
+		panic("siv: invalid buffer overlap")
+	}
+	for _, data := range fixedAAD {
+		if anyOverlap(out, data) {
+			panic("siv: invalid buffer overlap")
+		}
+	}
+
+	if anyOverlap(out, plaintext) {
+		copy(out[sivBlockSize:], plaintext)
+		plaintext = out[sivBlockSize:]
+	}
+	tag := (*[sivBlockSize]byte)(out[:sivBlockSize])
+	if s.cmac != nil {
+		s.cmac.s2v(fixedAAD, aad, plaintext, tag)
+	} else {
+		s.ghash.s2v(fixedAAD, aad, plaintext, tag)
+	}
+
+	if len(plaintext) > 0 {
+		original := *tag
+		s.crypt(out[sivBlockSize:], plaintext, tag)
+		*tag = original
+	}
+	return dst
+}
+
+func (s *SIV) crypt(dst, src []byte, counter *[sivBlockSize]byte) {
+	counter[8] &^= 0x80
+	counter[12] &^= 0x80
+	if len(src) < sivBlockSize && shortCTR(len(src)) {
+		s.ctr.Encrypt(counter[:], counter[:])
+		subtle.XORBytes(dst, src, counter[:])
+		return
+	}
+	CryptCTR(s.ctr, dst, src, counter[:])
+}
+
+// Open authenticates ciphertext and appends its plaintext to dst.
+// It clears any unauthenticated plaintext it wrote and returns nil and
+// [ErrSIVOpen] on failure. The output may overlap ciphertext exactly.
+// It panics on partial overlap or if the output overlaps associated data.
+func (s *SIV) Open(dst []byte, fixedAAD [][]byte, aad, ciphertext []byte) ([]byte, error) {
 	if len(ciphertext) < sivBlockSize {
 		return nil, ErrSIVOpen
 	}
-	var siv [sivBlockSize]byte
-	copy(siv[:], ciphertext[:sivBlockSize])
-	var q [sivBlockSize]byte
-	sivCTRIV(&siv, &q)
+
 	body := ciphertext[sivBlockSize:]
-	pt := make([]byte, len(body))
-	cipher.NewCTR(s.ctr, q[:]).XORKeyStream(pt, body)
-	var expected [sivBlockSize]byte
-	s.prf.s2v(additionalData, pt, &expected)
-	if subtle.ConstantTimeCompare(siv[:], expected[:]) != 1 {
-		for i := range pt {
-			pt[i] = 0
-		}
+	if len(dst) > math.MaxInt-len(body) {
 		return nil, ErrSIVOpen
 	}
-	return pt, nil
+	start := len(dst)
+	if cap(dst)-start >= len(body) {
+		dst = dst[:start+len(body)]
+	} else {
+		dst = append(dst, make([]byte, len(body))...)
+	}
+	out := dst[start:]
+	if inexactOverlap(out, ciphertext) || anyOverlap(out, aad) {
+		panic("siv: invalid buffer overlap")
+	}
+	for _, data := range fixedAAD {
+		if anyOverlap(out, data) {
+			panic("siv: invalid buffer overlap")
+		}
+	}
+
+	expected, _ := s.scratch.Get().(*[sivBlockSize]byte)
+	if expected == nil {
+		expected = new([sivBlockSize]byte)
+	}
+	tag := [sivBlockSize]byte(ciphertext)
+	if len(body) != 0 {
+		*expected = tag
+		if anyOverlap(out, ciphertext) {
+			copy(out, body)
+			body = out
+		}
+		s.crypt(out, body, expected)
+	}
+
+	if s.cmac != nil {
+		s.cmac.s2v(fixedAAD, aad, out, expected)
+	} else {
+		s.ghash.s2v(fixedAAD, aad, out, expected)
+	}
+	ok := subtle.ConstantTimeCompare(tag[:], expected[:])
+	clear(expected[:])
+	s.scratch.Put(expected)
+	if ok != 1 {
+		clear(out)
+		return nil, ErrSIVOpen
+	}
+	return dst, nil
 }

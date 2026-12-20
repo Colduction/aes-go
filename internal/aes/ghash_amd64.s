@@ -1,0 +1,80 @@
+//go:build !purego
+
+#include "textflag.h"
+
+TEXT ·cpuFeatures(SB), NOSPLIT, $0-4
+	MOVL $1, AX
+	CPUID
+	MOVL CX, ret+0(FP)
+	RET
+
+DATA reverse<>+0(SB)/8, $0x08090a0b0c0d0e0f
+DATA reverse<>+8(SB)/8, $0x0001020304050607
+DATA reverse<>+16(SB)/8, $0x0706050403020100
+DATA reverse<>+24(SB)/8, $0x0f0e0d0c0b0a0908
+GLOBL reverse<>(SB), RODATA|NOPTR, $32
+
+DATA reciprocal<>+0(SB)/8, $1
+DATA reciprocal<>+8(SB)/8, $0xc200000000000000
+GLOBL reciprocal<>(SB), RODATA|NOPTR, $16
+
+TEXT ·ghashBlocksAsm(SB), NOSPLIT, $0-41
+	MOVQ h+0(FP), AX
+	MOVQ y+8(FP), DI
+	MOVQ blocks_base+16(FP), SI
+	MOVQ blocks_len+24(FP), CX
+	SHRQ $4, CX
+	JZ done
+	MOVBLZX polyval+40(FP), DX
+	SHLQ $4, DX
+	LEAQ reverse<>(SB), BX
+	MOVOU (BX)(DX*1), X7
+	MOVOU reciprocal<>(SB), X6
+	MOVOU (AX), X1
+	PSHUFD $0x4e, X1, X1
+	PSHUFD $0xff, X1, X2
+	PSRAL $31, X2
+	PAND X6, X2
+	MOVOU X1, X3
+	PSRLQ $63, X3
+	PSLLDQ $8, X3
+	PSLLQ $1, X1
+	PXOR X2, X1
+	PXOR X3, X1
+	MOVOU (DI), X0
+	PSHUFD $0x4e, X0, X0
+
+loop:
+	MOVOU (SI), X2
+	PSHUFB X7, X2
+	PXOR X2, X0
+	MOVOU X0, X2
+	MOVOU X0, X3
+	MOVOU X0, X4
+	PCLMULQDQ $0x00, X1, X0
+	PCLMULQDQ $0x11, X1, X2
+	PCLMULQDQ $0x01, X1, X3
+	PCLMULQDQ $0x10, X1, X4
+	PXOR X4, X3
+	MOVOU X3, X4
+	PSLLDQ $8, X3
+	PSRLDQ $8, X4
+	PXOR X3, X0
+	PXOR X4, X2
+	MOVOU X0, X5
+	PCLMULQDQ $0x10, X6, X5
+	PSHUFD $0x4e, X0, X0
+	PXOR X5, X0
+	MOVOU X0, X5
+	PCLMULQDQ $0x10, X6, X5
+	PSHUFD $0x4e, X0, X0
+	PXOR X5, X0
+	PXOR X2, X0
+	ADDQ $16, SI
+	DECQ CX
+	JNZ loop
+
+	PSHUFD $0x4e, X0, X0
+	MOVOU X0, (DI)
+done:
+	RET

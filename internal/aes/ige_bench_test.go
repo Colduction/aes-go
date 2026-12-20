@@ -2,6 +2,7 @@ package aes
 
 import (
 	stdaes "crypto/aes"
+	"crypto/cipher"
 	"testing"
 )
 
@@ -14,6 +15,8 @@ var benchSizes = []struct {
 	{"64KB", 1 << 16},
 	{"1MB", 1 << 20},
 }
+
+var igeBenchMode cipher.BlockMode
 
 func BenchmarkIGEEncrypt(b *testing.B) {
 	for _, ks := range testKeySizes {
@@ -102,13 +105,13 @@ func BenchmarkIGENew(b *testing.B) {
 	b.Run("Encrypter", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			_ = NewIGEEncrypter(block, iv)
+			igeBenchMode = NewIGEEncrypter(block, iv)
 		}
 	})
 	b.Run("Decrypter", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			_ = NewIGEDecrypter(block, iv)
+			igeBenchMode = NewIGEDecrypter(block, iv)
 		}
 	})
 }

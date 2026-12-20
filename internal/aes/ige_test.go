@@ -216,6 +216,35 @@ func TestInPlaceDecrypt(t *testing.T) {
 	}
 }
 
+// TestIGEChaining verifies that successive calls preserve both feedback blocks
+// independently of the caller's buffers.
+func TestIGEChaining(t *testing.T) {
+	block := newBlock(t, seqBytes(32))
+	iv := seqBytes(IVSize)
+	src := seqBytes(stdaes.BlockSize * 7)
+	for _, decrypt := range []bool{false, true} {
+		mode := NewIGEEncrypter(block, iv)
+		want := refEncrypt(block, iv, src)
+		if decrypt {
+			mode = NewIGEDecrypter(block, iv)
+			want = refDecrypt(block, iv, src)
+		}
+		var got []byte
+		var off int
+		for _, blocks := range []int{1, 0, 4, 2} {
+			n := blocks * stdaes.BlockSize
+			buf := bytes.Clone(src[off : off+n])
+			mode.CryptBlocks(buf, buf)
+			got = append(got, buf...)
+			clear(buf)
+			off += n
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("IGE feedback mismatch after buffer reuse, decrypt=%t", decrypt)
+		}
+	}
+}
+
 func TestEmptyInput(t *testing.T) {
 	block := newBlock(t, fillBytes(16, 0xaa))
 	iv := fillBytes(IVSize, 0xbb)

@@ -7,28 +7,27 @@ import (
 )
 
 const (
-	// IVSize is the required IV length: two concatenated AES blocks.
-	IVSize = aes.BlockSize << 1
-	// blockMask is used for fast block-alignment checks without division.
+	// IVSize is the size in bytes of two concatenated AES blocks.
+	IVSize    = aes.BlockSize << 1
 	blockMask = aes.BlockSize - 1
 )
 
-// igeEncrypter holds the mutable IGE encryption state.
 type igeEncrypter struct {
 	b      cipher.Block
 	prevCT [aes.BlockSize]byte
 	prevPT [aes.BlockSize]byte
 }
 
-// igeDecrypter holds the mutable IGE decryption state.
 type igeDecrypter struct {
 	b      cipher.Block
 	prevCT [aes.BlockSize]byte
 	prevPT [aes.BlockSize]byte
 }
 
-// NewIGEEncrypter returns a [cipher.BlockMode] that encrypts data in IGE mode
-// using the given block cipher and iv.
+// NewIGEEncrypter returns an IGE [cipher.BlockMode] for an AES block cipher.
+// It copies the initial ciphertext and plaintext feedback blocks, in that
+// order, and panics if the IV is shorter than [IVSize] bytes.
+// The mode carries both feedback blocks across calls.
 func NewIGEEncrypter(block cipher.Block, iv []byte) cipher.BlockMode {
 	var enc igeEncrypter
 	enc.b = block
@@ -37,8 +36,8 @@ func NewIGEEncrypter(block cipher.Block, iv []byte) cipher.BlockMode {
 	return &enc
 }
 
-// NewIGEDecrypter returns a [cipher.BlockMode] that decrypts data in IGE mode
-// using the given block cipher and iv. The iv layout is identical to [NewIGEEncrypter].
+// NewIGEDecrypter returns an IGE [cipher.BlockMode] for AES decryption.
+// It uses the same IV layout, length checks and feedback rules as [NewIGEEncrypter].
 func NewIGEDecrypter(block cipher.Block, iv []byte) cipher.BlockMode {
 	var dec igeDecrypter
 	dec.b = block
@@ -59,21 +58,18 @@ func (x *igeEncrypter) CryptBlocks(dst, src []byte) {
 		panic("ige: output smaller than input")
 	}
 
-	var saved [aes.BlockSize]byte
+	feedback := x.prevCT[:]
 	for i := 0; i < len(src); i += aes.BlockSize {
-		var (
-			s = src[i : i+aes.BlockSize : i+aes.BlockSize]
-			d = dst[i : i+aes.BlockSize : i+aes.BlockSize]
-		)
-		copy(saved[:], s)
-
-		subtle.XORBytes(d, s, x.prevCT[:])
+		s := src[i : i+aes.BlockSize : i+aes.BlockSize]
+		d := dst[i : i+aes.BlockSize : i+aes.BlockSize]
+		saved := [aes.BlockSize]byte(s)
+		subtle.XORBytes(d, s, feedback)
 		x.b.Encrypt(d, d)
 		subtle.XORBytes(d, d, x.prevPT[:])
-
-		copy(x.prevCT[:], d)
-		copy(x.prevPT[:], saved[:])
+		x.prevPT = saved
+		feedback = d
 	}
+	copy(x.prevCT[:], feedback)
 }
 
 // BlockSize returns the cipher block size.
@@ -88,19 +84,16 @@ func (x *igeDecrypter) CryptBlocks(dst, src []byte) {
 		panic("ige: output smaller than input")
 	}
 
-	var saved [aes.BlockSize]byte
+	feedback := x.prevPT[:]
 	for i := 0; i < len(src); i += aes.BlockSize {
-		var (
-			s = src[i : i+aes.BlockSize : i+aes.BlockSize]
-			d = dst[i : i+aes.BlockSize : i+aes.BlockSize]
-		)
-		copy(saved[:], s)
-
-		subtle.XORBytes(d, s, x.prevPT[:])
+		s := src[i : i+aes.BlockSize : i+aes.BlockSize]
+		d := dst[i : i+aes.BlockSize : i+aes.BlockSize]
+		saved := [aes.BlockSize]byte(s)
+		subtle.XORBytes(d, s, feedback)
 		x.b.Decrypt(d, d)
 		subtle.XORBytes(d, d, x.prevCT[:])
-
-		copy(x.prevCT[:], saved[:])
-		copy(x.prevPT[:], d)
+		x.prevCT = saved
+		feedback = d
 	}
+	copy(x.prevPT[:], feedback)
 }
